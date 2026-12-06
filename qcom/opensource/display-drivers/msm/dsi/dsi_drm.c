@@ -5,6 +5,7 @@
  */
 
 
+#include <linux/moduleparam.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_atomic.h>
 
@@ -24,6 +25,12 @@
 #define DEFAULT_PANEL_JITTER_DENOMINATOR	1
 #define DEFAULT_PANEL_JITTER_ARRAY_SIZE		2
 #define DEFAULT_PANEL_PREFILL_LINES	25
+
+static char dsi_boot_resolution[32];
+module_param_string(boot_resolution, dsi_boot_resolution,
+		    sizeof(dsi_boot_resolution), 0644);
+MODULE_PARM_DESC(boot_resolution,
+	"Preferred DSI connector boot resolution in WxH format");
 
 static struct dsi_display_mode_priv_info default_priv_info = {
 	.panel_jitter_numer = DEFAULT_PANEL_JITTER_NUMERATOR,
@@ -1129,8 +1136,9 @@ static void dsi_drm_update_checksum(struct edid *edid)
 int dsi_connector_get_modes(struct drm_connector *connector, void *data,
 		const struct msm_resource_caps_info *avail_res)
 {
-	int rc, i;
+	int rc, i, preferred_idx = -1;
 	u32 count = 0, edid_size;
+	u32 boot_w = 0, boot_h = 0, best_refresh = 0;
 	struct dsi_display_mode *modes = NULL;
 	struct drm_display_mode drm_mode;
 	struct dsi_display *display = data;
@@ -1163,6 +1171,22 @@ int dsi_connector_get_modes(struct drm_connector *connector, void *data,
 		goto end;
 	}
 
+	if (sscanf(dsi_boot_resolution, "%ux%u", &boot_w, &boot_h) == 2 &&
+			boot_w > 0 && boot_h > 0) {
+		for (i = 0; i < count; i++) {
+			if (modes[i].timing.h_active == boot_w &&
+					modes[i].timing.v_active == boot_h &&
+					(preferred_idx < 0 ||
+					 modes[i].timing.refresh_rate > best_refresh)) {
+				preferred_idx = i;
+				best_refresh = modes[i].timing.refresh_rate;
+			}
+		}
+		if (preferred_idx >= 0)
+			DSI_INFO("preferring boot resolution %ux%u@%uHz (mode %d)\n",
+				 boot_w, boot_h, best_refresh, preferred_idx);
+	}
+
 	for (i = 0; i < count; i++) {
 		struct drm_display_mode *m;
 
@@ -1179,7 +1203,10 @@ int dsi_connector_get_modes(struct drm_connector *connector, void *data,
 		m->width_mm = connector->display_info.width_mm;
 		m->height_mm = connector->display_info.height_mm;
 
-		if (display->cmdline_timing != NO_OVERRIDE) {
+		if (preferred_idx >= 0) {
+			if (i == preferred_idx)
+				m->type |= DRM_MODE_TYPE_PREFERRED;
+		} else if (display->cmdline_timing != NO_OVERRIDE) {
 			/* get the preferred mode from dsi display mode */
 			if (modes[i].is_preferred)
 				m->type |= DRM_MODE_TYPE_PREFERRED;
