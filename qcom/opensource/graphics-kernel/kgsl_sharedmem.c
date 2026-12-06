@@ -724,7 +724,7 @@ static void _dma_cache_op(struct device *dev, struct page *page,
 int kgsl_cache_range_op(struct kgsl_memdesc *memdesc, uint64_t offset,
 		uint64_t size, unsigned int op)
 {
-	int i;
+	u64 first, end, i;
 
 	if (memdesc->flags & KGSL_MEMFLAGS_IOCOHERENT)
 		return 0;
@@ -740,28 +740,23 @@ int kgsl_cache_range_op(struct kgsl_memdesc *memdesc, uint64_t offset,
 	if (offset + size > memdesc->size)
 		return -ERANGE;
 
-	size += offset & ~PAGE_MASK;
-	offset &= PAGE_MASK;
+	first = offset >> PAGE_SHIFT;
+	end = ((offset + size - 1) >> PAGE_SHIFT) + 1;
 
-	/* If there is a sgt, use for_each_sg_page to walk it */
 	if (memdesc->sgt) {
 		struct sg_page_iter sg_iter;
 
-		for_each_sg_page(memdesc->sgt->sgl, &sg_iter,
-			PAGE_ALIGN(size) >> PAGE_SHIFT, offset >> PAGE_SHIFT)
+		i = first;
+		for_each_sgtable_page(memdesc->sgt, &sg_iter, first) {
 			_dma_cache_op(memdesc->dev, sg_page_iter_page(&sg_iter), op);
+			if (++i == end)
+				break;
+		}
 		return 0;
 	}
 
-	/* Otherwise just walk through the list of pages */
-	for (i = 0; i < memdesc->page_count; i++) {
-		u64 cur = (i << PAGE_SHIFT);
-
-		if ((cur < offset) || (cur >= (offset + size)))
-			continue;
-
+	for (i = first; i < min_t(u64, end, memdesc->page_count); i++)
 		_dma_cache_op(memdesc->dev, memdesc->pages[i], op);
-	}
 
 	return 0;
 }
