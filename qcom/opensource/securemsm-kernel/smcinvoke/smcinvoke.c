@@ -30,7 +30,9 @@
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/firmware/qcom/qcom_tzmem.h>
 #include <linux/freezer.h>
+#include <linux/genalloc.h>
 #include <linux/ratelimit.h>
+#include <linux/sizes.h>
 #include <asm/cacheflush.h>
 /* QSEE result words shared by both firmware interfaces. */
 #define QSEOS_RESULT_INCOMPLETE 1
@@ -354,13 +356,99 @@ static const char thread_name[MAX_THREAD_NUMBER][MAX_CHAR_NAME] = {
 static struct Object adci_rootEnv = Object_NULL;
 
 
+#define SMCINVOKE_MSG_POOL_SIZE		SZ_4M
+#define SMCINVOKE_MSG_POOL_MIN_CHUNK	SZ_256K
+#define SMCINVOKE_MSG_POOL_MAX_CHUNKS	(SMCINVOKE_MSG_POOL_SIZE / SMCINVOKE_MSG_POOL_MIN_CHUNK)
+
 struct smcinvoke_message {
 	struct qtee_shm shm;
 	u64 bridge;
+	bool from_pool;
+};
+
+struct smcinvoke_msg_chunk {
+	void *vaddr;
+	size_t size;
 };
 
 /* Keep the original Kalama transport budget across concurrent invocations. */
 static atomic_long_t smcinvoke_message_bytes = ATOMIC_LONG_INIT(0);
+static struct gen_pool *smcinvoke_msg_pool;
+static struct smcinvoke_msg_chunk smcinvoke_msg_chunks[SMCINVOKE_MSG_POOL_MAX_CHUNKS];
+static unsigned int smcinvoke_msg_chunk_count;
+static atomic_t smcinvoke_msg_pool_retained = ATOMIC_INIT(0);
+
+static void smcinvoke_msg_pool_destroy(void)
+{
+	unsigned int i;
+
+	if (!smcinvoke_msg_pool)
+		return;
+	if (atomic_read(&smcinvoke_msg_pool_retained) ||
+	    gen_pool_avail(smcinvoke_msg_pool) != gen_pool_size(smcinvoke_msg_pool)) {
+		pr_warn("retaining QTEE message pool with %d active bridge(s)\n",
+			atomic_read(&smcinvoke_msg_pool_retained));
+		return;
+	}
+	gen_pool_destroy(smcinvoke_msg_pool);
+	smcinvoke_msg_pool = NULL;
+	for (i = 0; i < smcinvoke_msg_chunk_count; i++) {
+		free_pages_exact(smcinvoke_msg_chunks[i].vaddr,
+				 smcinvoke_msg_chunks[i].size);
+		smcinvoke_msg_chunks[i].vaddr = NULL;
+		smcinvoke_msg_chunks[i].size = 0;
+	}
+	smcinvoke_msg_chunk_count = 0;
+}
+
+static void smcinvoke_msg_pool_init(void)
+{
+	struct gen_pool *pool;
+	size_t total = 0;
+	size_t chunk_size = SMCINVOKE_MSG_POOL_SIZE;
+
+	if (legacy_smc_call || smcinvoke_msg_pool)
+		return;
+
+	pool = gen_pool_create(PAGE_SHIFT, -1);
+	if (!pool) {
+		pr_warn("failed to create QTEE message pool, using dynamic pages\n");
+		return;
+	}
+
+	while (total < SMCINVOKE_MSG_POOL_SIZE &&
+	       smcinvoke_msg_chunk_count < SMCINVOKE_MSG_POOL_MAX_CHUNKS &&
+	       chunk_size >= SMCINVOKE_MSG_POOL_MIN_CHUNK) {
+		size_t try_size = min(chunk_size, SMCINVOKE_MSG_POOL_SIZE - total);
+		void *vaddr;
+
+		vaddr = alloc_pages_exact(try_size, GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN);
+		if (!vaddr) {
+			chunk_size >>= 1;
+			continue;
+		}
+		if (gen_pool_add_virt(pool, (unsigned long)vaddr,
+				      virt_to_phys(vaddr), try_size, -1)) {
+			free_pages_exact(vaddr, try_size);
+			break;
+		}
+		smcinvoke_msg_chunks[smcinvoke_msg_chunk_count].vaddr = vaddr;
+		smcinvoke_msg_chunks[smcinvoke_msg_chunk_count].size = try_size;
+		smcinvoke_msg_chunk_count++;
+		total += try_size;
+	}
+
+	if (!total) {
+		gen_pool_destroy(pool);
+		pr_warn("failed to preallocate QTEE message pool, using dynamic pages\n");
+		return;
+	}
+
+	smcinvoke_msg_pool = pool;
+	pr_info("preallocated %zu KiB QTEE message pool (%u chunk%s)\n",
+		total >> 10, smcinvoke_msg_chunk_count,
+		smcinvoke_msg_chunk_count == 1 ? "" : "s");
+}
 
 static int smcinvoke_alloc_message(size_t size, struct smcinvoke_message *msg)
 {
@@ -369,23 +457,46 @@ static int smcinvoke_alloc_message(size_t size, struct smcinvoke_message *msg)
 
 	if (legacy_smc_call)
 		return qtee_shmbridge_allocate_shm(size, shm);
-	if (!size || size > SZ_4M || !PAGE_ALIGNED(size))
+	if (!size || size > SMCINVOKE_MSG_POOL_SIZE || !PAGE_ALIGNED(size))
 		return -EINVAL;
-	if (atomic_long_add_return(size, &smcinvoke_message_bytes) > SZ_4M)
+	if (atomic_long_add_return(size, &smcinvoke_message_bytes) >
+	    SMCINVOKE_MSG_POOL_SIZE)
 		goto release_budget;
 
-	/* The QTEE object transport shares each cacheable message separately. */
-	shm->vaddr = alloc_pages_exact(size, GFP_KERNEL | __GFP_ZERO);
-	if (!shm->vaddr)
-		goto release_budget;
+	/*
+	 * The QTEE object transport shares each cacheable message separately.
+	 * Prefer the boot-preallocated cacheable pool so high-order messages
+	 * remain immune to buddy fragmentation after long uptime.
+	 */
+	msg->from_pool = false;
+	if (smcinvoke_msg_pool) {
+		unsigned long addr = gen_pool_alloc(smcinvoke_msg_pool, size);
+
+		if (addr) {
+			shm->vaddr = (void *)addr;
+			memset(shm->vaddr, 0, size);
+			msg->from_pool = true;
+		}
+	}
+	if (!shm->vaddr) {
+		shm->vaddr = alloc_pages_exact(size, GFP_KERNEL | __GFP_ZERO);
+		if (!shm->vaddr)
+			goto release_budget;
+	}
 	shm->size = size;
 	shm->paddr = virt_to_phys(shm->vaddr);
 	ret = qcom_tzmem_shm_bridge_create(shm->paddr, size, &msg->bridge);
 	if (!ret)
 		return 0;
 
-	free_pages_exact(shm->vaddr, size);
+	if (msg->from_pool)
+		gen_pool_free(smcinvoke_msg_pool, (unsigned long)shm->vaddr, size);
+	else
+		free_pages_exact(shm->vaddr, size);
 	shm->vaddr = NULL;
+	shm->paddr = 0;
+	shm->size = 0;
+	msg->from_pool = false;
 release_budget:
 	atomic_long_sub(size, &smcinvoke_message_bytes);
 	return ret;
@@ -406,12 +517,24 @@ static void smcinvoke_free_message(struct smcinvoke_message *msg)
 	ret = qcom_scm_shm_bridge_delete(msg->bridge);
 	if (ret) {
 		/* Keep the pages and their charge while firmware can access them. */
+		if (msg->from_pool)
+			atomic_inc(&smcinvoke_msg_pool_retained);
 		pr_err_ratelimited("cannot retire QTEE message bridge: %d\n", ret);
+		shm->vaddr = NULL;
+		msg->from_pool = false;
 		return;
 	}
 	memzero_explicit(shm->vaddr, shm->size);
-	free_pages_exact(shm->vaddr, shm->size);
+	if (msg->from_pool)
+		gen_pool_free(smcinvoke_msg_pool, (unsigned long)shm->vaddr, shm->size);
+	else
+		free_pages_exact(shm->vaddr, shm->size);
 	atomic_long_sub(shm->size, &smcinvoke_message_bytes);
+	shm->vaddr = NULL;
+	shm->paddr = 0;
+	shm->size = 0;
+	msg->bridge = 0;
+	msg->from_pool = false;
 }
 
 static int prepare_send_scm_msg(const uint8_t *in_buf, phys_addr_t in_paddr,
@@ -2809,9 +2932,12 @@ static int smcinvoke_probe(struct platform_device *pdev)
 			"qcom,support-legacy_smc");
 	invoke_cmd = legacy_smc_call ? SMCINVOKE_INVOKE_CMD_LEGACY : SMCINVOKE_INVOKE_CMD;
 
+	smcinvoke_msg_pool_init();
+
 	rc = smcinvoke_create_kthreads();
 	if (rc) {
 		pr_err("smcinvoke_create_kthreads failed %d\n", rc);
+		smcinvoke_msg_pool_destroy();
 		return rc;
 	}
 
@@ -2865,6 +2991,7 @@ exit_unreg_chrdev_region:
 	unregister_chrdev_region(smcinvoke_device_no, count);
 exit_destroy_wkthread:
 	smcinvoke_destroy_kthreads();
+	smcinvoke_msg_pool_destroy();
 	return rc;
 }
 
@@ -2877,6 +3004,7 @@ static void smcinvoke_remove(struct platform_device *pdev)
 	device_destroy(driver_class, smcinvoke_device_no);
 	class_destroy(driver_class);
 	unregister_chrdev_region(smcinvoke_device_no, count);
+	smcinvoke_msg_pool_destroy();
 }
 
 static int __maybe_unused smcinvoke_suspend(struct platform_device *pdev,
