@@ -1314,6 +1314,16 @@ static int battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
 	return rc;
 }
 
+static int battery_psy_capacity_pct(struct battery_chg_dev *bcdev,
+				    struct psy_state *pst)
+{
+	if (IS_ENABLED(CONFIG_QTI_PMIC_GLINK_CLIENT_DEBUG) &&
+	    bcdev->fake_soc >= 0 && bcdev->fake_soc <= 100)
+		return bcdev->fake_soc;
+
+	return (int)DIV_ROUND_CLOSEST(pst->prop[BATT_CAPACITY], 100);
+}
+
 static int battery_psy_get_prop(struct power_supply *psy,
 		enum power_supply_property prop,
 		union power_supply_propval *pval)
@@ -1348,11 +1358,24 @@ static int battery_psy_get_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_MODEL_NAME:
 		pval->strval = pst->model;
 		break;
+	case POWER_SUPPLY_PROP_STATUS:
+		pval->intval = pst->prop[prop_id];
+		if (pval->intval == POWER_SUPPLY_STATUS_FULL) {
+			/*
+			 * M2391 ADSP reports Full during Meizu's twice_cv
+			 * top-up stage (~96-99%) while ui_soc is still
+			 * climbing to 100%. Keep status as Charging until
+			 * reported capacity reaches 100% so AOSP's
+			 * BatteryStatus.isCharged() does not show "Charged"
+			 * while charging is still in progress.
+			 */
+			if (!read_property_id(bcdev, pst, BATT_CAPACITY) &&
+			    battery_psy_capacity_pct(bcdev, pst) < 100)
+				pval->intval = POWER_SUPPLY_STATUS_CHARGING;
+		}
+		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
-		pval->intval = DIV_ROUND_CLOSEST(pst->prop[prop_id], 100);
-		if (IS_ENABLED(CONFIG_QTI_PMIC_GLINK_CLIENT_DEBUG) &&
-		   (bcdev->fake_soc >= 0 && bcdev->fake_soc <= 100))
-			pval->intval = bcdev->fake_soc;
+		pval->intval = battery_psy_capacity_pct(bcdev, pst);
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
 		pval->intval = DIV_ROUND_CLOSEST((int)pst->prop[prop_id], 10);
