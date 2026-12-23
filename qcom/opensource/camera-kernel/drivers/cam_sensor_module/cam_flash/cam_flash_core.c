@@ -1920,17 +1920,26 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 			}
 			flash_query_info =
 				(struct cam_flash_query_curr *)cmd_buf;
+			if (cam_flash_meizu_matches(fctrl)) {
+				for (i = 0; i < fctrl->flash_num_sources; i++)
+					query_curr_ma +=
+						soc_private->flash_max_current[i];
+				if (!query_curr_ma)
+					query_curr_ma = 1000;
+				rc = 0;
+			} else {
 #if __or(IS_REACHABLE(CONFIG_LEDS_QPNP_FLASH_V2), \
 			IS_REACHABLE(CONFIG_LEDS_QTI_FLASH))
-			rc = cam_flash_led_prepare(fctrl->switch_trigger,
-				QUERY_MAX_AVAIL_CURRENT, &query_curr_ma,
-				soc_private->is_wled_flash);
+				rc = cam_flash_led_prepare(fctrl->switch_trigger,
+					QUERY_MAX_AVAIL_CURRENT, &query_curr_ma,
+					soc_private->is_wled_flash);
 
-			CAM_DBG(CAM_FLASH, "query_curr_ma = %d",
-				query_curr_ma);
+				CAM_DBG(CAM_FLASH, "query_curr_ma = %d",
+					query_curr_ma);
 #else
-			rc = -EOPNOTSUPP;
+				rc = -EOPNOTSUPP;
 #endif
+			}
 
 			if (rc) {
 				CAM_ERR(CAM_FLASH,

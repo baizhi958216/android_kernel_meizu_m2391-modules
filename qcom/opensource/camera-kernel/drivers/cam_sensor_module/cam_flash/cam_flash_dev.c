@@ -258,6 +258,36 @@ static int32_t cam_flash_driver_cmd(struct cam_flash_ctrl *fctrl,
 		}
 		break;
 	}
+	case CAM_FLUSH_REQ: {
+		struct cam_flush_dev_cmd flush_cmd;
+
+		rc = copy_from_user(&flush_cmd, u64_to_user_ptr(cmd->handle),
+			sizeof(flush_cmd));
+		if (rc) {
+			CAM_ERR(CAM_FLASH, "Failed copy flush cmd from user");
+			rc = -EFAULT;
+			goto release_mutex;
+		}
+		if (fctrl->flash_state == CAM_FLASH_STATE_INIT)
+			break;
+		if (!fctrl->func_tbl.flush_req)
+			break;
+		if (flush_cmd.flush_type == CAM_FLUSH_TYPE_ALL) {
+			fctrl->last_flush_req = flush_cmd.req_id;
+			rc = fctrl->func_tbl.flush_req(fctrl, FLUSH_ALL, 0);
+		} else if (flush_cmd.flush_type == CAM_FLUSH_TYPE_REQ) {
+			rc = fctrl->func_tbl.flush_req(fctrl, FLUSH_REQ,
+				flush_cmd.req_id);
+		} else {
+			CAM_ERR(CAM_FLASH, "Invalid flush type: %u",
+				flush_cmd.flush_type);
+			rc = -EINVAL;
+		}
+		if (rc)
+			CAM_ERR(CAM_FLASH, "Flash flush failed: type=%u rc=%d",
+				flush_cmd.flush_type, rc);
+		break;
+	}
 	default:
 		CAM_ERR(CAM_FLASH, "Invalid Opcode: %d", cmd->op_code);
 		rc = -EINVAL;
