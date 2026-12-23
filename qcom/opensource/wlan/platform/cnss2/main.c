@@ -1187,10 +1187,17 @@ static int cnss_setup_dms_mac(struct cnss_plat_data *plat_priv)
 		}
 	}
 qmi_send:
-	if (plat_priv->dms.mac_valid)
+	if (plat_priv->dms.mac_valid) {
+		if (!plat_priv->dms.mac_provisioned &&
+		    is_valid_ether_addr(plat_priv->dms.mac)) {
+			if (!cnss_utils_set_wlan_mac_address(plat_priv->dms.mac,
+							     ARRAY_SIZE(plat_priv->dms.mac)))
+				plat_priv->dms.mac_provisioned = true;
+		}
 		ret =
 		cnss_wlfw_wlan_mac_req_send_sync(plat_priv, plat_priv->dms.mac,
 						 ARRAY_SIZE(plat_priv->dms.mac));
+	}
 
 	return ret;
 }

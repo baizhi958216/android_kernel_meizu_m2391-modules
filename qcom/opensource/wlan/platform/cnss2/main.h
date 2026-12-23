@@ -485,6 +485,7 @@ enum cnss_ce_index {
 
 struct cnss_dms_data {
 	u32 mac_valid;
+	bool mac_provisioned;
 	u8 mac[QMI_WLFW_MAC_ADDR_SIZE_V01];
 };
 
