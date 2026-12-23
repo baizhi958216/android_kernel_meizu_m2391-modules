@@ -50,6 +50,10 @@ static ssize_t ois_enable_show(struct device *dev,
 	if (!ctrl)
 		return -EINVAL;
 	mutex_lock(&ctrl->ois_mutex);
+	if (ctrl->cam_ois_state != CAM_OIS_START) {
+		mutex_unlock(&ctrl->ois_mutex);
+		return -EIO;
+	}
 	meizu_ois_read(ctrl, 2, &value, CAMERA_SENSOR_I2C_TYPE_BYTE, true);
 	if (value == 5)
 		ctrl->meizu_enable_status = 0;
@@ -110,6 +114,10 @@ static ssize_t reg_data_store(struct device *dev, struct device_attribute *attr,
 			mutex_unlock(&ctrl->ois_mutex);
 			return -EINVAL;
 		}
+		if (ctrl->cam_ois_state != CAM_OIS_START) {
+			mutex_unlock(&ctrl->ois_mutex);
+			return -EIO;
+		}
 		rc = meizu_ois_write(ctrl, address, value, width);
 		if (rc < 0)
 			CAM_ERR(CAM_OIS, "Meizu register write failed: %d", rc);
@@ -130,6 +138,10 @@ static ssize_t reg_data_show(struct device *dev, struct device_attribute *attr,
 	if (!ctrl)
 		return -EINVAL;
 	mutex_lock(&ctrl->ois_mutex);
+	if (ctrl->cam_ois_state != CAM_OIS_START) {
+		mutex_unlock(&ctrl->ois_mutex);
+		return -EIO;
+	}
 	rc = meizu_ois_read(ctrl, ctrl->meizu_read_address, &value,
 		ctrl->meizu_read_width, false);
 	if (rc < 0) {
@@ -162,7 +174,7 @@ static ssize_t ois_xy_show(struct device *dev, struct device_attribute *attr,
 	if (!ctrl)
 		return -EINVAL;
 	mutex_lock(&ctrl->ois_mutex);
-	if (ctrl->cam_ois_state <= CAM_OIS_ACQUIRE) {
+	if (ctrl->cam_ois_state != CAM_OIS_START) {
 		length = sysfs_emit(buf, "Not in right state(%d) to control OIS\n",
 			ctrl->cam_ois_state);
 		goto out;
@@ -209,6 +221,8 @@ static ssize_t ois_reset_show(struct device *dev, struct device_attribute *attr,
 	struct cam_ois_ctrl_t *ctrl = dev_get_drvdata(dev);
 	int result;
 
+	if (!ctrl)
+		return -EINVAL;
 	mutex_lock(&ctrl->ois_mutex);
 	result = ctrl->meizu_cali_result;
 	mutex_unlock(&ctrl->ois_mutex);
@@ -294,9 +308,15 @@ static ssize_t ois_angle_store(struct device *dev, struct device_attribute *attr
 	u64 ratio;
 	int angle = 0, rc;
 
+	if (!ctrl)
+		return -EINVAL;
 	if (sscanf(buf, "%d", &angle) != 1 || (u32)angle >= 20)
 		return -EINVAL;
 	mutex_lock(&ctrl->ois_mutex);
+	if (ctrl->cam_ois_state != CAM_OIS_START) {
+		mutex_unlock(&ctrl->ois_mutex);
+		return -EIO;
+	}
 	if (meizu_ois_read(ctrl, 0x8438, &x, CAMERA_SENSOR_I2C_TYPE_WORD, true) < 0 ||
 	    meizu_ois_read(ctrl, 0x8447, &y, CAMERA_SENSOR_I2C_TYPE_WORD, true) < 0 ||
 	    meizu_ois_read(ctrl, 0x8477, &base, CAMERA_SENSOR_I2C_TYPE_WORD, true) < 0)
