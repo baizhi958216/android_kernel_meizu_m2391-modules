@@ -261,6 +261,8 @@ struct dsi_panel {
 	int meizu_last_aod_command;
 	u32 meizu_adfr_fps;
 	bool meizu_adfr_auto;
+	bool meizu_adfr_manual;
+	bool meizu_adfr_low_bl_locked;
 	bool te_using_watchdog_timer;
 	struct dsi_qsync_capabilities qsync_caps;
 	struct dsi_avr_capabilities avr_caps;

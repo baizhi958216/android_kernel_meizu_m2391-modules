@@ -604,6 +604,79 @@ int dsi_panel_meizu_set_brightness(struct dsi_panel *panel, u16 brightness)
  * The caller must supply the state and serialize this with mode changes.
  * Stock deliberately logs transport errors and returns zero to backlight.
  */
+#define MEIZU_ADFR_LOW_BL_ENTER 520
+#define MEIZU_ADFR_LOW_BL_EXIT  580
+
+static enum dsi_cmd_set_type dsi_panel_meizu_auto_hop_cmd(u32 fps)
+{
+	switch (fps) {
+	case 1: return DSI_CMD_SET_HOP_AUTO_1HZ;
+	case 10: return DSI_CMD_SET_HOP_AUTO_10HZ;
+	case 40: return DSI_CMD_SET_HOP_AUTO_40HZ;
+	default: return DSI_CMD_SET_HOP_AUTO_30HZ;
+	}
+}
+
+static bool dsi_panel_meizu_should_lock_adfr(struct dsi_panel *panel, u32 bl)
+{
+	if (panel->meizu_adfr_low_bl_locked)
+		return bl < MEIZU_ADFR_LOW_BL_EXIT;
+	return bl < MEIZU_ADFR_LOW_BL_ENTER;
+}
+
+/*
+ * Lock Samsung E6 LTPO panel to fixed 120 Hz below ~125 nits (DBV < 520)
+ * when in automatic ADFR mode to prevent low-brightness 120 <-> 30 Hz
+ * gamma/luminance flicker; resume autonomous LTPO above ~140 nits (DBV >= 580).
+ * Caller holds panel->panel_lock.
+ */
+static int dsi_panel_meizu_apply_auto_adfr_locked(struct dsi_panel *panel,
+		u32 bl, bool force)
+{
+	bool want_lock;
+	int rc;
+
+	if (!panel->panel_initialized || panel->meizu_aod_active ||
+	    panel->meizu_adfr_manual || !panel->cur_mode ||
+	    panel->cur_mode->timing.refresh_rate != 120)
+		return 0;
+
+	want_lock = dsi_panel_meizu_should_lock_adfr(panel, bl);
+	if (!force && want_lock == panel->meizu_adfr_low_bl_locked)
+		return 0;
+
+	if (want_lock) {
+		rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_MINFPS_120);
+		if (rc) {
+			DSI_ERR("Meizu ADFR low-bl 120Hz lock failed: %d\n", rc);
+			return rc;
+		}
+		if (!panel->meizu_adfr_low_bl_locked)
+			DSI_INFO("Meizu ADFR low-bl locked 120Hz (bl=%u)\n", bl);
+		panel->meizu_adfr_low_bl_locked = true;
+		return 0;
+	}
+
+	rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_OPTIMIZE);
+	if (rc) {
+		DSI_ERR("Meizu ADFR optimize failed: %d\n", rc);
+		return rc;
+	}
+	if (panel->meizu_adfr_fps) {
+		rc = dsi_panel_tx_cmd_set(panel,
+			dsi_panel_meizu_auto_hop_cmd(panel->meizu_adfr_fps));
+		if (rc) {
+			DSI_ERR("Meizu ADFR auto hop %u failed: %d\n",
+				panel->meizu_adfr_fps, rc);
+			return rc;
+		}
+	}
+	if (panel->meizu_adfr_low_bl_locked)
+		DSI_INFO("Meizu ADFR low-bl unlocked auto (bl=%u)\n", bl);
+	panel->meizu_adfr_low_bl_locked = false;
+	return 0;
+}
+
 int dsi_panel_meizu_dispatch_brightness(struct dsi_panel *panel, u32 brightness,
 		bool aod_active, int *last_aod_command)
 {
@@ -616,6 +689,9 @@ int dsi_panel_meizu_dispatch_brightness(struct dsi_panel *panel, u32 brightness,
 		if (rc < 0)
 			DSI_ERR("Meizu normal brightness %u failed: %d\n",
 				brightness, rc);
+		else if (brightness > 0)
+			dsi_panel_meizu_apply_auto_adfr_locked(panel,
+				brightness, false);
 		return 0;
 	}
 
@@ -664,12 +740,12 @@ static void dsi_panel_meizu_recover_brightness(struct dsi_panel *panel)
 	dsi_panel_meizu_set_brightness(panel, (u16)brightness);
 }
 
-/* Stock dsi_panel_set_adfr .text 0x176674..0x176994. */
+/* Stock dsi_panel_set_adfr .text 0x176674..0x176994, plus low-bl anti-flicker lock. */
 int dsi_panel_meizu_set_adfr(struct dsi_panel *panel, u32 request, bool force)
 {
-	static u32 manual_flag = 1;
 	u32 mode = request >> 16;
 	u32 fps = request & 0xffff;
+	bool was_manual, manual;
 	bool optimized = false;
 	enum dsi_cmd_set_type command;
 	int rc = 0;
@@ -683,49 +759,57 @@ int dsi_panel_meizu_set_adfr(struct dsi_panel *panel, u32 request, bool force)
 	mutex_lock(&panel->panel_lock);
 	if (!panel->panel_initialized)
 		goto out;
-	if (force || (mode && mode != manual_flag)) {
+
+	was_manual = panel->meizu_adfr_manual;
+	if (mode == 2)
+		manual = true;
+	else if (mode == 1)
+		manual = false;
+	else
+		manual = was_manual;
+	panel->meizu_adfr_manual = manual;
+
+	if (!manual) {
+		bool fps_changed = (fps != panel->meizu_adfr_fps);
+
+		if (fps_changed)
+			panel->meizu_adfr_fps = fps;
+		panel->meizu_adfr_auto = true;
+		rc = dsi_panel_meizu_apply_auto_adfr_locked(panel,
+			panel->bl_config.bl_level,
+			force || was_manual || fps_changed);
+		goto out;
+	}
+
+	panel->meizu_adfr_low_bl_locked = false;
+	if (force || !was_manual) {
 		rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_OPTIMIZE);
 		optimized = true;
 		if (rc)
 			DSI_ERR("Meizu ADFR optimize failed: %d\n", rc);
 	}
-	if (mode)
-		manual_flag = mode;
 	if (!optimized && fps == panel->meizu_adfr_fps)
 		goto out;
 
-	if (manual_flag == 1) {
-		if (fps == panel->meizu_adfr_fps)
-			goto out;
-		switch (fps) {
-		case 1: command = DSI_CMD_SET_HOP_AUTO_1HZ; break;
-		case 10: command = DSI_CMD_SET_HOP_AUTO_10HZ; break;
-		case 40: command = DSI_CMD_SET_HOP_AUTO_40HZ; break;
-		default: command = DSI_CMD_SET_HOP_AUTO_30HZ; break;
-		}
-	} else if (manual_flag == 2) {
-		switch (fps) {
-		case 1: command = DSI_CMD_SET_MINFPS_1; break;
-		case 5: command = DSI_CMD_SET_MINFPS_5; break;
-		case 10: command = DSI_CMD_SET_MINFPS_10; break;
-		case 15: command = DSI_CMD_SET_MINFPS_15; break;
-		case 20: command = DSI_CMD_SET_MINFPS_20; break;
-		case 24: command = DSI_CMD_SET_MINFPS_24; break;
-		case 30: command = DSI_CMD_SET_MINFPS_30; break;
-		case 40: command = DSI_CMD_SET_MINFPS_40; break;
-		case 60: command = DSI_CMD_SET_MINFPS_60; break;
-		case 120: command = DSI_CMD_SET_MINFPS_120; break;
-		default: command = DSI_CMD_SET_MINFPS_10; break;
-		}
-	} else {
-		goto out;
+	switch (fps) {
+	case 1: command = DSI_CMD_SET_MINFPS_1; break;
+	case 5: command = DSI_CMD_SET_MINFPS_5; break;
+	case 10: command = DSI_CMD_SET_MINFPS_10; break;
+	case 15: command = DSI_CMD_SET_MINFPS_15; break;
+	case 20: command = DSI_CMD_SET_MINFPS_20; break;
+	case 24: command = DSI_CMD_SET_MINFPS_24; break;
+	case 30: command = DSI_CMD_SET_MINFPS_30; break;
+	case 40: command = DSI_CMD_SET_MINFPS_40; break;
+	case 60: command = DSI_CMD_SET_MINFPS_60; break;
+	case 120: command = DSI_CMD_SET_MINFPS_120; break;
+	default: command = DSI_CMD_SET_MINFPS_10; break;
 	}
 	rc = dsi_panel_tx_cmd_set(panel, command);
 	if (!rc)
 		panel->meizu_adfr_fps = fps;
 	else
 		DSI_ERR("Meizu ADFR command %d failed: %d\n", command, rc);
-	panel->meizu_adfr_auto = manual_flag == 1;
+	panel->meizu_adfr_auto = false;
 out:
 	mutex_unlock(&panel->panel_lock);
 	return rc;
@@ -4741,18 +4825,17 @@ int dsi_panel_set_nolp(struct dsi_panel *panel)
 		goto exit;
 
 	if (dsi_panel_is_m2391(panel)) {
-		/* Stock .text 0x176f8c..0x176fcc, including error order. */
+		/* Stock .text 0x176f8c..0x176fcc, respecting low-bl ADFR lock. */
 		rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_AOD2NOR);
 		if (!rc)
 			panel->meizu_aod_active = false;
 		else
 			DSI_ERR("Meizu AOD2NOR failed: %d\n", rc);
 		panel->meizu_last_aod_command = -1;
-		rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_OPTIMIZE);
-		if (rc)
-			DSI_ERR("Meizu optimize command failed: %d\n", rc);
 		dsi_panel_meizu_recover_brightness(panel);
-		goto exit;
+		mutex_unlock(&panel->panel_lock);
+		dsi_panel_meizu_set_adfr(panel, panel->meizu_adfr_fps, true);
+		return rc;
 	}
 
 	/*
