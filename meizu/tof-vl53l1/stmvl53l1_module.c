@@ -144,7 +144,7 @@ static int stmvl53l1_release(struct inode *inode, struct file *file);
 static int ctrl_start(struct stmvl53l1_data *data);
 static int ctrl_stop(struct stmvl53l1_data *data);
 
-static bool force_device_on_en_default = true;
+static bool force_device_on_en_default = false;
 
 module_param(force_device_on_en_default, bool, 0444);
 MODULE_PARM_DESC(force_device_on_en_default,
@@ -403,11 +403,26 @@ static int reset_release(struct stmvl53l1_data *data)
 	if (!data->reset_state)
 		return 0;
 
+	if (!data->supply_powered) {
+		rc = stmvl53l1_module_func_tbl.power_up(data->client_object);
+		if (rc) {
+			vl53l1_errmsg("power up fail rc=%d\n", rc);
+			return rc;
+		}
+		data->supply_powered = true;
+		usleep_range(1000, 1500);
+	}
+
 	rc = stmvl53l1_module_func_tbl.reset_release(data->client_object);
-	if (rc)
+	if (rc) {
 		vl53l1_errmsg("reset release fail rc=%d\n", rc);
-	else
+		if (!data->force_device_on_en && data->supply_powered) {
+			stmvl53l1_module_func_tbl.power_down(data->client_object);
+			data->supply_powered = false;
+		}
+	} else {
 		data->reset_state = 0;
+	}
 
 	return rc;
 }
@@ -416,17 +431,23 @@ static int reset_hold(struct stmvl53l1_data *data)
 {
 	int rc;
 
-	if (data->reset_state)
-		return 0;
-
 	if (data->force_device_on_en)
 		return 0;
 
-	rc = stmvl53l1_module_func_tbl.reset_hold(data->client_object);
-	if (!rc)
+	if (!data->reset_state) {
+		rc = stmvl53l1_module_func_tbl.reset_hold(data->client_object);
+		if (rc)
+			return rc;
 		data->reset_state = 1;
+	}
 
-	return rc;
+	if (data->supply_powered) {
+		usleep_range(100, 200);
+		stmvl53l1_module_func_tbl.power_down(data->client_object);
+		data->supply_powered = false;
+	}
+
+	return 0;
 }
 
 /**
@@ -701,12 +722,12 @@ static int stmvl53l1_start(struct stmvl53l1_data *data)
 		vl53l1_errmsg("VL53L1_StaticInit @%d fail %d\n",
 				__LINE__, rc);
 		rc = store_last_error(data, rc);
-		goto done;
+		goto err_hold;
 	}
 
 	rc = stmvl53l1_sendparams(data);
 	if (rc)
-		goto done;
+		goto err_hold;
 
 	/* init the timing  */
 	st_gettimeofday(&data->start_tv);
@@ -724,7 +745,7 @@ static int stmvl53l1_start(struct stmvl53l1_data *data)
 		vl53l1_errmsg("VL53L1_StartMeasurement @%d fail %d",
 				__LINE__, rc);
 		rc = store_last_error(data, rc);
-		goto done;
+		goto err_hold;
 	}
 
 	data->meas.cnt = 0;
@@ -738,6 +759,10 @@ static int stmvl53l1_start(struct stmvl53l1_data *data)
 		schedule_delayed_work(&data->dwork,
 			msecs_to_jiffies(data->poll_delay_ms));
 	}
+	goto done;
+
+err_hold:
+	reset_hold(data);
 done:
 	data->is_first_start_done = true;
 
@@ -760,11 +785,10 @@ static int stmvl53l1_stop(struct stmvl53l1_data *data)
 				__LINE__, rc);
 		rc = store_last_error(data, rc);
 	}
-	/* put device under reset */
+	data->enable_sensor = 0;
+	/* put device under reset and gate its supply */
 	/* do we ask explicit intr stop or just use stop */
 	reset_hold(data);
-
-	data->enable_sensor = 0;
 	if (data->poll_mode) {
 		/* cancel periodical polling work */
 		cancel_delayed_work(&data->dwork);
@@ -2219,29 +2243,40 @@ static int ctrl_reg_access_locked(struct stmvl53l1_data *data, void *p)
 	}
 
 	/* put back to user only needed amount of data */
-	if (!reg.is_read) {
-		rc = VL53L1_WriteMulti(&data->stdev, (uint16_t)reg.index,
-				reg.data.bytes, reg.cnt);
-		reg.status = rc;
-		/* for write only write back status no data */
-		total_byte = offsetof(struct stmvl53l1_register, data.b);
-		vl53l1_dbgmsg("wr %x %d bytes statu %d\n",
-				reg.index, reg.cnt, rc);
-		if (rc)
-			rc = store_last_error(data, rc);
-	} else {
-		rc = VL53L1_ReadMulti(&data->stdev, (uint16_t)reg.index,
-				reg.data.bytes, reg.cnt);
-		reg.status = rc;
-		vl53l1_dbgmsg("rd %x %d bytes status %d\n",
-				reg.index, reg.cnt, rc);
-		/*  if fail do not copy back data only status */
-		if (rc) {
-			total_byte = offsetof(struct stmvl53l1_register,
-					data.b);
-			rc = store_last_error(data, rc);
+	{
+		bool was_reset = !data->enable_sensor && data->reset_state;
+
+		if (was_reset) {
+			rc = reset_release(data);
+			if (rc)
+				return rc;
 		}
-		/* else the total byte is already the full pay-load with data */
+		if (!reg.is_read) {
+			rc = VL53L1_WriteMulti(&data->stdev, (uint16_t)reg.index,
+					reg.data.bytes, reg.cnt);
+			reg.status = rc;
+			/* for write only write back status no data */
+			total_byte = offsetof(struct stmvl53l1_register, data.b);
+			vl53l1_dbgmsg("wr %x %d bytes statu %d\n",
+					reg.index, reg.cnt, rc);
+			if (rc)
+				rc = store_last_error(data, rc);
+		} else {
+			rc = VL53L1_ReadMulti(&data->stdev, (uint16_t)reg.index,
+					reg.data.bytes, reg.cnt);
+			reg.status = rc;
+			vl53l1_dbgmsg("rd %x %d bytes status %d\n",
+					reg.index, reg.cnt, rc);
+			/*  if fail do not copy back data only status */
+			if (rc) {
+				total_byte = offsetof(struct stmvl53l1_register,
+						data.b);
+				rc = store_last_error(data, rc);
+			}
+			/* else the total byte is already the full pay-load with data */
+		}
+		if (was_reset)
+			reset_hold(data);
 	}
 
 	if (copy_to_user(p, &reg, total_byte)) {
@@ -2962,9 +2997,18 @@ static int ctrl_saved_calibration(struct stmvl53l1_data *data,
 		goto out;
 	}
 	if (save) {
+		bool was_reset = !data->enable_sensor && data->reset_state;
+
+		if (was_reset) {
+			rc = reset_release(data);
+			if (rc)
+				goto out;
+		}
 		data->is_delay_allowed = true;
 		rc = VL53L1_GetUID(&data->stdev, &record.uid);
 		data->is_delay_allowed = false;
+		if (was_reset)
+			reset_hold(data);
 		if (rc) {
 			vl53l1_errmsg("VL53L1_GetUID fail %d", rc);
 			rc = store_last_error(data, rc);
@@ -3288,6 +3332,7 @@ static int ctrl_perform_calibration(struct stmvl53l1_data *data, void __user *p)
 	if (rc) {
 		vl53l1_errmsg("VL53L1_StaticInit fail => %d", rc);
 		rc = store_last_error(data, rc);
+		reset_hold(data);
 		goto done;
 	}
 
@@ -4090,12 +4135,7 @@ int stmvl53l1_setup(struct stmvl53l1_data *data)
 	data->last_error = VL53L1_ERROR_NONE;
 	data->is_device_remove = false;
 
-	rc = stmvl53l1_module_func_tbl.power_up(data->client_object);
-	if (rc) {
-		vl53l1_errmsg("%d,error rc %d\n", __LINE__, rc);
-		goto exit_func_end;
-	}
-	data->supply_powered = true;
+	data->supply_powered = false;
 	rc = reset_release(data);
 	if (rc)
 		goto exit_func_end;
@@ -4326,6 +4366,7 @@ void stmvl53l1_pm_suspend_stop(struct stmvl53l1_data *data)
 	rc = _ctrl_stop(data);
 	if (rc < 0)
 		vl53l1_errmsg("stop failed %d aborting anyway\n", rc);
+	reset_hold(data);
 
 	vl53l1_dbgmsg("done\n");
 }
